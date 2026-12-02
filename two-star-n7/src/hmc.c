@@ -1,4 +1,6 @@
 #include "hmc.h"
+#include "oracle.h"
+#include <stdio.h>
 #include <gsl/gsl_randist.h>
 #include <gsl/gsl_vector.h>
 #include <gsl/gsl_matrix.h>
@@ -251,8 +253,30 @@ int local_ran_mvgaussian(const gsl_rng * r, const gsl_vector * mu, const gsl_mat
   return GSL_SUCCESS;
 }
 
+/*
+	Auxiliary statistics at theta: the TNT sampler started from the
+	observed graph (production), or exact iid draws from the enumeration
+	oracle (benchmark, aux=exact). Either way they land in
+	sampler->samp_stats[0..ndraws-1], which the gradient, the Z-ratio
+	and the NDG pool read unchanged.
+*/
+static void aux_draw(SAMPLER2 *sampler, double *theta, const HMC_OPTS *opts)
+{
+	if(opts != NULL && opts->aux_oracle != NULL)
+		oracle_draw(opts->aux_oracle, theta, sampler->ndraws, sampler->samprng, sampler->samp_stats);
+	else
+		tnt_run2(sampler, theta);
+}
 
-void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *theta_cur, size_t nfrogs, double hmc_eps, double target_accept, size_t corr_type, size_t endterms, PRIOR *prior, char *results_filename, char *log_filename, char *time_filename, gsl_rng *rng)
+/* Reset the TNT chain to the observed graph; exact draws leave nothing to reset. */
+static void aux_restore(SAMPLER2 *sampler, const HMC_OPTS *opts)
+{
+	if(opts != NULL && opts->aux_oracle != NULL)
+		return;
+	tnt_restore(sampler);
+}
+
+void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *theta_cur, size_t nfrogs, double hmc_eps, double target_accept, size_t corr_type, size_t endterms, PRIOR *prior, char *results_filename, char *log_filename, char *time_filename, gsl_rng *rng, const HMC_OPTS *opts)
 {
 	size_t i;	/* main loop */
 	size_t f;	/* frog loop */
@@ -264,6 +288,10 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 	double logalphahmc = 0.0;
 	double time_temp;
 	double clock = 0.0;
+
+	/* benchmark: eps= and L= fix the step size and trajectory length from
+	   iteration 0, so both dual-averaging blocks below are skipped */
+	int fixed_tuning = (opts != NULL && opts->fixed_tuning);
 
 	/* open the results file */
 	FILE *results_file = fopen(results_filename, "w+");
@@ -339,6 +367,8 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 	fprintf(log_file,"M: %.15lf %.15lf %.15lf %.15lf\n", M[0], M[1], M[2], M[3]);
 	fprintf(log_file,"Minv: %.15lf %.15lf %.15lf %.15lf\n", Minv[0], Minv[1], Minv[2], Minv[3]);
 	fprintf(log_file,"z_z'_correction: %zu\n", corr_type);
+	if(opts != NULL && opts->summary != NULL)
+		fprintf(log_file,"options: %s\n", opts->summary);
 	fprintf(results_file,"theta_edge theta_2star\n");
 	fprintf(time_file,"iteration time_seconds\n");
 
@@ -366,7 +396,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 		}
 
 		/* get the gradient at evol_theta (== theta_cur at iteration start) */
-		tnt_run2(sampler, evol_theta);
+		aux_draw(sampler, evol_theta, opts);
 
 		/* Refresh the NDG IS pool at evol_theta = theta_cur, and cache
 		   log p(theta_cur) while the pool is fresh at this point. */
@@ -382,7 +412,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 		}
 
 		get_loggrad(sampler, evol_theta, prior, loggrad);
-		tnt_restore(sampler);
+		aux_restore(sampler, opts);
 
 		/* evolve p forward half a step */
 		for(d = 0; d < sampler->nstats; ++d)
@@ -396,7 +426,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 			evol_theta[1] += hmc_eps*(Minv[2]*evol_p[0] + Minv[3]*evol_p[1]);
 
 			/* get the gradient at evol_theta */
-			tnt_run2(sampler, evol_theta);
+			aux_draw(sampler, evol_theta, opts);
 
 			/* Refresh the NDG IS pool at this leapfrog node. The hull
 			   absorbs every sample cumulatively; the pool is replaced
@@ -420,7 +450,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 			}
 
 			/* restore the sampler back to observed graph */
-			tnt_restore(sampler);
+			aux_restore(sampler, opts);
 
 			/* step p forward one full step */
 			for(d = 0; d < sampler->nstats; ++d)
@@ -439,7 +469,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 		evol_theta[1] += hmc_eps*(Minv[2]*evol_p[0] + Minv[3]*evol_p[1]);
 
 		/* get the gradient at evol_theta (trajectory endpoint == theta_new) */
-		tnt_run2(sampler, evol_theta);
+		aux_draw(sampler, evol_theta, opts);
 
 		/* Refresh the NDG IS pool at the trajectory endpoint and cache
 		   log p(theta_new) while the pool is fresh at this point. */
@@ -468,7 +498,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 		}
 
 		/* restore the sampler back to observed graph */			
-		tnt_restore(sampler);
+		aux_restore(sampler, opts);
 
 		/* evolve p forward half a step */
 		for(d = 0; d < sampler->nstats; ++d)
@@ -503,7 +533,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 		
 
 		/* adaptively tune the stepsize */
-		if(i < 1000)
+		if(!fixed_tuning && i < 1000)
 		{
 			hmc_eps = exp(hmc_autotune2(&Hbar, &logepsbar, target_accept, logalphahmc, 1.0+i, mu, t0, kappa, lambda));
 			hmc_halfeps = 0.5*hmc_eps;
@@ -512,7 +542,7 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 			if(nfrogs > 50) { nfrogs = 50; hmc_eps = int_time/50.0; hmc_halfeps = 0.5*hmc_eps; }
 			fprintf(stdout, "%zu eps: %.15lf epsbar: %.15lf nfrogs: %zu (%zu) theta: %.15lf %.15lf\n",i, hmc_eps, exp(logepsbar), nfrogs, (size_t)(int_time/exp(logepsbar)), theta_cur[0], theta_cur[1]);
 		}
-		if(i == 1000)
+		if(!fixed_tuning && i == 1000)
 		{
 			hmc_eps = exp(logepsbar);
 			hmc_halfeps = 0.5*hmc_eps;
@@ -521,9 +551,30 @@ void hmc_algorithm_massmatrix(size_t iterations, SAMPLER2 *sampler, double *thet
 			if(nfrogs > 50) { nfrogs = 50; hmc_eps = int_time/50.0; hmc_halfeps = 0.5*hmc_eps; }
 			fprintf(stdout, "%zu eps: %.15lf epsbar: %.15lf nfrogs: %zu theta: %.15lf %.15lf\n",i, hmc_eps, hmc_eps, nfrogs, theta_cur[0], theta_cur[1]);
 		}
+		if(fixed_tuning && i == 1000)
+		{
+			/* same line as above, so parse_stdout() in the R scripts records the fixed eps and L */
+			fprintf(stdout, "%zu eps: %.15lf epsbar: %.15lf nfrogs: %zu theta: %.15lf %.15lf\n",i, hmc_eps, hmc_eps, nfrogs, theta_cur[0], theta_cur[1]);
+		}
 
 		fprintf(results_file, "%+.16lf %+.16lf\n", theta_cur[0], theta_cur[1]);
 		fflush(results_file);
+
+		/* benchmark: dump the NDG hull after iteration i (hull_dump_at=) */
+		if(opts != NULL && opts->n_dump > 0)
+		{
+			size_t k;
+			for(k = 0; k < opts->n_dump; ++k)
+			{
+				if(opts->dump_at[k] == i)
+				{
+					char dump_path[4096];
+					snprintf(dump_path, sizeof(dump_path), "%s%zu.txt", opts->dump_prefix, i);
+					prior_ndg_dump_hull(prior, dump_path);
+					break;
+				}
+			}
+		}
 
 		/* stop the code every 1000th iteration and log the time */
 		if((i % 100) == 0)

@@ -109,12 +109,23 @@
 
 	No ground-truth knowledge
 	-------------------------
-	This module never reads a precomputed hull indicator or enumeration.
-	It operates purely on the integer sufficient statistics handed to it
-	via prior_ndg_set_pool or prior_ndg_warm_start.
+	The adaptive NDG prior never reads a precomputed hull indicator or
+	enumeration. It operates purely on the integer sufficient statistics
+	handed to it via prior_ndg_set_pool or prior_ndg_warm_start.
+
+	Benchmark extensions (../benchmark/PLAN.md, section 4)
+	------------------------------------------------------
+	Two opt-in modes exist only for the exact n = 7 benchmark and are
+	reached only through driver flags:
+	  hull=frozen  the hull is built once from a file and then frozen;
+	               pool samples are classified by the polygon test alone.
+	  ndg=exact    PRIOR_NDG_EXACT evaluates a_C(theta) exactly from the
+	               enumeration table in oracle.c. It is an oracle by
+	               design: the benchmark's exact-prior reference variant.
 */
 
 #include "prior.h"
+#include "oracle.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -301,6 +312,92 @@ static void ndg_log_gradient(PRIOR *prior, double *theta, double *grad_out)
 }
 
 /* ================================================================== */
+/*  NDG exact (benchmark only, ndg=exact)                             */
+/* ================================================================== */
+
+/*
+	With z_k = log f_k + theta' g_k over the oracle table,
+
+	    log a_C(theta) = LSE_{k interior}(z_k) - LSE_{all k}(z_k),
+	    d/d theta log a_C = E_theta[g | interior] - E_theta[g],
+
+	and the prior is p_strength times these. Each sum is shifted by its
+	own maximum, so neither can underflow to zero.
+*/
+static void ndg_exact_shifts(const ORACLE *o, const double *theta,
+                             double *zmax_all, double *zmax_int)
+{
+	int k;
+	*zmax_all = NEG_INF;
+	*zmax_int = NEG_INF;
+	for(k = 0; k < o->K; ++k)
+	{
+		double z = o->logf[k] + theta[0] * (double)o->e[k] + theta[1] * (double)o->t[k];
+		if(z > *zmax_all) *zmax_all = z;
+		if(o->interior[k] && z > *zmax_int) *zmax_int = z;
+	}
+}
+
+static double ndg_exact_log_density(PRIOR *prior, double *theta)
+{
+	const ORACLE *o = prior->ndg_oracle;
+	double zmax_all, zmax_int;
+	double s_all = 0.0, s_int = 0.0;
+	int k;
+
+	if(prior->ndg_p == 0.0) return 0.0;
+
+	ndg_exact_shifts(o, theta, &zmax_all, &zmax_int);
+	for(k = 0; k < o->K; ++k)
+	{
+		double z = o->logf[k] + theta[0] * (double)o->e[k] + theta[1] * (double)o->t[k];
+		s_all += exp(z - zmax_all);
+		if(o->interior[k]) s_int += exp(z - zmax_int);
+	}
+
+	return prior->ndg_p * ((zmax_int + log(s_int)) - (zmax_all + log(s_all)));
+}
+
+static void ndg_exact_log_gradient(PRIOR *prior, double *theta, double *grad_out)
+{
+	const ORACLE *o = prior->ndg_oracle;
+	double zmax_all, zmax_int;
+	double D = 0.0, D_g0 = 0.0, D_g1 = 0.0;   /* all states      */
+	double N = 0.0, N_g0 = 0.0, N_g1 = 0.0;   /* interior states */
+	int k;
+
+	grad_out[0] = 0.0;
+	grad_out[1] = 0.0;
+	if(prior->ndg_p == 0.0) return;
+
+	ndg_exact_shifts(o, theta, &zmax_all, &zmax_int);
+	for(k = 0; k < o->K; ++k)
+	{
+		double g0 = (double)o->e[k];
+		double g1 = (double)o->t[k];
+		double z  = o->logf[k] + theta[0] * g0 + theta[1] * g1;
+		double w  = exp(z - zmax_all);
+
+		D    += w;
+		D_g0 += w * g0;
+		D_g1 += w * g1;
+
+		if(o->interior[k])
+		{
+			double v = exp(z - zmax_int);
+			N    += v;
+			N_g0 += v * g0;
+			N_g1 += v * g1;
+		}
+	}
+
+	if(N <= 0.0 || D <= 0.0) return;
+
+	grad_out[0] = prior->ndg_p * (N_g0 / N - D_g0 / D);
+	grad_out[1] = prior->ndg_p * (N_g1 / N - D_g1 / D);
+}
+
+/* ================================================================== */
 /*  Constructors / destructor                                         */
 /* ================================================================== */
 
@@ -383,6 +480,29 @@ PRIOR *prior_create_ndg(int s1_max, int s2_max, double p_strength)
 	fprintf(stdout,
 		"Created NDG prior: bbox=[0,%d]x[0,%d], p_strength=%.6f\n",
 		s1_max, s2_max, p_strength);
+
+	return p;
+}
+
+/*
+	prior_create_ndg_exact: benchmark only (ndg=exact). Borrows the
+	oracle table; there is no hull and no pool.
+*/
+PRIOR *prior_create_ndg_exact(const struct oracle *oracle, double p_strength)
+{
+	PRIOR *p;
+
+	if(!oracle) return NULL;
+	p = calloc(1, sizeof(PRIOR));
+	if(!p) return NULL;
+
+	p->type       = PRIOR_NDG_EXACT;
+	p->ndg_p      = p_strength;
+	p->ndg_oracle = oracle;
+
+	fprintf(stdout,
+		"Created exact NDG prior: %d states, p_strength=%.6f\n",
+		oracle->K, p_strength);
 
 	return p;
 }
@@ -603,23 +723,74 @@ void prior_ndg_set_pool(PRIOR        *prior,
 	{
 		prior->ndg_g1[i] = s1_samples[i];
 		prior->ndg_g2[i] = s2_samples[i];
-		hull_add(prior->ndg_hull, s1_samples[i], s2_samples[i]);
+		if(!prior->ndg_hull_frozen)
+			hull_add(prior->ndg_hull, s1_samples[i], s2_samples[i]);
 	}
 
 	/* ---- Classify every sample against the FINAL hull state. ---- */
 	/* The first hull_is_interior call on a dirty hull triggers a
 	   rebuild; subsequent calls in this loop hit the cached
-	   interior[] bitmap in O(1) each. */
+	   interior[] bitmap in O(1) each. A frozen hull (benchmark,
+	   hull=frozen) never saw the pool samples, so it is queried by
+	   the polygon test alone. */
 	for(i = 0; i < m; ++i)
 	{
-		prior->ndg_in_hull[i] =
-			hull_is_interior(prior->ndg_hull, prior->ndg_g1[i], prior->ndg_g2[i]);
+		prior->ndg_in_hull[i] = prior->ndg_hull_frozen
+			? hull_is_interior_geom(prior->ndg_hull, prior->ndg_g1[i], prior->ndg_g2[i])
+			: hull_is_interior(prior->ndg_hull, prior->ndg_g1[i], prior->ndg_g2[i]);
 	}
 
 	/* ---- Record the reference parameter and pool size. ---- */
 	prior->ndg_tref[0] = theta_tilde[0];
 	prior->ndg_tref[1] = theta_tilde[1];
 	prior->ndg_m       = m;
+}
+
+/* ================================================================== */
+/*  NDG: frozen hull and hull dumps (benchmark only)                  */
+/* ================================================================== */
+
+/*
+	prior_ndg_freeze_hull: hull=frozen. Reads the points with the
+	warm-start parser (same file format), then freezes the hull, so that
+	prior_ndg_set_pool stops adding pool samples and classifies them by
+	the polygon test alone. Used for the true hull (all attainable
+	statistics) and for the pilot hulls C_r.
+*/
+int prior_ndg_freeze_hull(PRIOR *prior, const char *filename)
+{
+	if(!prior || prior->type != PRIOR_NDG || !filename) return 1;
+
+	if(hull_n_observed(prior->ndg_hull) != 0)
+	{
+		fprintf(stderr, "ERROR: the NDG hull must be empty before it is frozen from %s\n", filename);
+		return 1;
+	}
+	if(prior_ndg_warm_start(prior, filename) != 0) return 1;
+	if(hull_n_vertices(prior->ndg_hull) < 3)
+	{
+		fprintf(stderr, "ERROR: the hull in %s has fewer than 3 vertices, so its interior is empty\n", filename);
+		return 1;
+	}
+
+	prior->ndg_hull_frozen = 1;
+	fprintf(stdout, "NDG hull frozen: %zu points, %d vertices\n",
+	        hull_n_observed(prior->ndg_hull), hull_n_vertices(prior->ndg_hull));
+	return 0;
+}
+
+/* hull_dump_at: write the current hull (observed points, then vertices). */
+void prior_ndg_dump_hull(PRIOR *prior, const char *path)
+{
+	FILE *check;
+
+	if(!prior || prior->type != PRIOR_NDG || !path) return;
+	hull_dump(prior->ndg_hull, path);
+
+	/* hull_dump returns silently when it cannot open the file */
+	check = fopen(path, "r");
+	if(check) fclose(check);
+	else      fprintf(stderr, "WARNING: could not write hull dump %s\n", path);
 }
 
 /* ================================================================== */
@@ -672,6 +843,9 @@ double prior_log_density(PRIOR *prior, double *theta)
 
 		case PRIOR_NDG:
 			return ndg_log_density(prior, theta);
+
+		case PRIOR_NDG_EXACT:
+			return ndg_exact_log_density(prior, theta);
 
 		default:
 			return 0.0;
@@ -753,6 +927,9 @@ double prior_log_ratio(PRIOR *prior, double *theta_cur, double *theta_new)
 			return lp_new - lp_cur;
 		}
 
+		case PRIOR_NDG_EXACT:
+			return ndg_exact_log_density(prior, theta_new) - ndg_exact_log_density(prior, theta_cur);
+
 		default:
 			return 0.0;
 	}
@@ -808,6 +985,10 @@ void prior_log_gradient(PRIOR *prior, double *theta, double *grad_out)
 
 		case PRIOR_NDG:
 			ndg_log_gradient(prior, theta, grad_out);
+			break;
+
+		case PRIOR_NDG_EXACT:
+			ndg_exact_log_gradient(prior, theta, grad_out);
 			break;
 
 		default:

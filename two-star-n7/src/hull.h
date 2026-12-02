@@ -51,6 +51,11 @@ void   hull_add(HULL *h, int s1, int s2);
    added since the last query. Out-of-bounds and unseen cells return 0. */
 int    hull_is_interior(HULL *h, int s1, int s2);
 
+/* Strict-interior test by the polygon alone, without the seen[] gate.
+   Benchmark only: used by the frozen-hull mode (prior.c), where pool
+   samples are never added to the hull. Out-of-bounds cells return 0. */
+int    hull_is_interior_geom(HULL *h, int s1, int s2);
+
 /* Diagnostics. */
 size_t hull_n_observed(const HULL *h);
 int    hull_n_vertices(HULL *h);          /* triggers rebuild if dirty */

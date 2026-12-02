@@ -543,6 +543,27 @@ int hull_is_interior(HULL *h, int s1, int s2)
 	return h->interior[idx] ? 1 : 0;
 }
 
+/*
+	hull_is_interior_geom: the same strict-interior answer from the
+	polygon alone, with no seen[] gate. hull_rebuild's phase 4 already
+	fills interior[] for every lattice cell in the bounding box, so this
+	is the cached bitmap lookup without the gate.
+
+	Benchmark only (hull=frozen): a frozen hull is built once from a file
+	and pool samples are never added to it, so an attainable statistic
+	strictly inside the polygon must count as interior even if the file
+	did not contain it.
+*/
+int hull_is_interior_geom(HULL *h, int s1, int s2)
+{
+	if(!h) return 0;
+	if(s1 < 0 || s1 > h->s1_max) return 0;
+	if(s2 < 0 || s2 > h->s2_max) return 0;
+
+	if(h->dirty) hull_rebuild(h);
+	return h->interior[s1 * h->grid_stride + s2] ? 1 : 0;
+}
+
 size_t hull_n_observed(const HULL *h)
 {
 	return h ? h->n_observed : 0;

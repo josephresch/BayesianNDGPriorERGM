@@ -7,6 +7,9 @@
 #define PRIOR_NORMAL  1
 #define PRIOR_UNIFORM 2
 #define PRIOR_NDG     3
+#define PRIOR_NDG_EXACT 4   /* benchmark only (ndg=exact): exact a_C from the oracle table */
+
+struct oracle;   /* oracle.h; used only by PRIOR_NDG_EXACT */
 
 /*
 	PRIOR: Normal, Uniform, or adaptive Non-Degeneracy (NDG).
@@ -72,6 +75,19 @@ typedef struct {
 	/* Empirical convex hull. Owned by this PRIOR object; grows
 	   monotonically across the entire HMC run. */
 	HULL   *ndg_hull;
+
+	/* ---- Benchmark-only extensions (../benchmark/PLAN.md, section 4).
+	   Both are zero unless a driver flag sets them, which leaves the
+	   adaptive NDG behaviour above unchanged. ---- */
+
+	/* hull=frozen: the hull is built once from a file and never grows;
+	   pool samples are classified by the polygon test alone. */
+	int     ndg_hull_frozen;
+
+	/* ndg=exact (type PRIOR_NDG_EXACT): log p = p * log a_C(theta),
+	   evaluated exactly over the oracle table; the pool is ignored.
+	   Not owned by the PRIOR. */
+	const struct oracle *ndg_oracle;
 } PRIOR;
 
 /* ------------------------------------------------------------------ */
@@ -88,6 +104,13 @@ PRIOR *prior_create_uniform(double lo0, double hi0, double lo1, double hi1);
                         s2_max = n*(n-1)*(n-2)/2
      p_strength     : exponent applied to log Phat (q is fixed at 0). */
 PRIOR *prior_create_ndg(int s1_max, int s2_max, double p_strength);
+
+/* Benchmark only (ndg=exact): the exact non-degeneracy prior
+     log p(theta) = p_strength * log a_C(theta),
+     a_C(theta)   = P_theta(g(Y) strictly inside the true convex hull),
+   computed by enumeration over the oracle table, which must outlive the
+   PRIOR. prior_ndg_set_pool is a no-op for this type. */
+PRIOR *prior_create_ndg_exact(const struct oracle *oracle, double p_strength);
 
 void prior_destroy(PRIOR *prior);
 
@@ -119,6 +142,18 @@ void prior_ndg_set_pool(PRIOR        *prior,
                         const int    *s2_samples,
                         int           m,
                         const double *theta_tilde);
+
+/* Benchmark only (hull=frozen). Build the hull from a file in the
+   warm-start format, then freeze it: later prior_ndg_set_pool calls add
+   nothing to the hull and classify each pool sample by the polygon test
+   alone (hull_is_interior_geom). The hull must be empty when this is
+   called, and the file must give at least 3 hull vertices. Returns 0 on
+   success, nonzero on failure. */
+int  prior_ndg_freeze_hull(PRIOR *prior, const char *filename);
+
+/* Write the current NDG hull with hull_dump (observed points, then
+   vertices). No-op for non-NDG priors. */
+void prior_ndg_dump_hull(PRIOR *prior, const char *path);
 
 /* ------------------------------------------------------------------ */
 /*  Density, ratio, gradient                                          */
